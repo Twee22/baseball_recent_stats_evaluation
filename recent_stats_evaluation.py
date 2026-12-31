@@ -1,200 +1,261 @@
+"""How well do a batter's last N plate appearances predict the next one?
+
+Outputs (in results/):
+  correlation_table.csv      correlation of last-N AVG/OBP/SLG with the next outcome
+  correlation_*.png          plots of the above
+  recency_by_lag.csv/.png    is a PA 1-10 ago more informative than one 250-500 ago?
+  hot_cold.csv               what hot and cold batters actually do next
+"""
 import os
-import pandas as pd
-import pybaseball
-from pybaseball import statcast
-import numpy as np
+from concurrent.futures import ProcessPoolExecutor
+
+# One process per metric; without this their BLAS threads fight and run ~3x slower.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from tqdm import tqdm
-import time
-import warnings
+import numpy as np
+import pandas as pd
 
-# Suppress specific FutureWarnings from pybaseball
-warnings.filterwarnings(
-    "ignore",
-    message=".*errors='ignore' is deprecated.*",
-    category=FutureWarning,
-    module='pybaseball.*'
-)
-warnings.filterwarnings(
-    "ignore",
-    message=".*DataFrame concatenation with empty or all-NA entries is deprecated.*",
-    category=FutureWarning
-)
+from fetch_data import load_plate_appearances
 
-pybaseball.cache.enable()
+OUT = "results"
+MAX_WINDOW = 250
+LONG_WINDOWS = [350, 500, 750, 1000]
+LONG_HISTORY = 1000
+LAG_BINS = [(1, 5), (6, 10), (11, 25), (26, 50), (51, 100), (101, 250), (251, 500), (501, 1000)]
+HOT_WINDOW = 25
+N_BOOT = 500
+METRICS = ["avg", "obp", "slg"]
+COLORS = {"avg": "#2a78d6", "obp": "#1baf7a", "slg": "#e34948"}
 
-# -----------------------------------
-# Step 1: Fetch Statcast Data
-# -----------------------------------
+HITS = {"single": 1, "double": 2, "triple": 3, "home_run": 4}
+WALKS = {"walk", "intent_walk", "hit_by_pitch"}
+SAC_FLIES = {"sac_fly", "sac_fly_double_play"}
+SAC_BUNTS = {"sac_bunt", "sac_bunt_double_play"}
+NOT_A_PA = {"truncated_pa", "ejection", "game_advisory"}
 
-def fetch_statcast_data(
-    start_year=2013,
-    end_year=2023,
-    output_file='statcast_data.csv',
-    max_retries=3
-):
-    if os.path.exists(output_file):
-        print(f"[✓] Data file '{output_file}' already exists. Skipping download.")
-        return pd.read_csv(output_file, low_memory=False)
 
-    # Prepare CSV file with header
-    header_written = False
+# ----------------------------------- plate appearances
 
-    for year in range(start_year, end_year + 1):
-        for month in range(3, 11):  # March to October
-            start_date = f"{year}-{month:02d}-01"
-            end_date = f"{year}-{month:02d}-28"  # safe default
+def prepare(events):
+    """Add official AVG/OBP/SLG numerators (num_*) and denominators (den_*) to each PA."""
+    df = events[~events["events"].isin(NOT_A_PA)].copy()
 
-            for attempt in range(1, max_retries + 1):
-                try:
-                    print(f"Fetching data: {start_date} to {end_date} (Attempt {attempt})...")
-                    df = statcast(start_dt=start_date, end_dt=end_date)
+    # Pitchers hit until 2022. Leaving them in would inflate correlations by making
+    # "tell a pitcher from a hitter" part of the task. Two-way players count as hitters.
+    batted, pitched = df["batter"].value_counts(), df["pitcher"].value_counts()
+    is_pitcher = pitched.reindex(batted.index, fill_value=0) > batted
+    df = df[~df["batter"].isin(is_pitcher.index[is_pitcher])]
 
-                    if df is not None and not df.empty:
-                        mode = 'a' if header_written else 'w'
-                        df.to_csv(output_file, mode=mode, header=not header_written, index=False)
-                        header_written = True
-                        print(f"[✓] Appended {len(df)} rows for {start_date} to {end_date}")
-                    else:
-                        print(f"[!] Empty data for {start_date} to {end_date}")
-                    break
-                except Exception as e:
-                    print(f"[!] Failed to fetch {start_date} to {end_date}: {e}")
-                    if attempt < max_retries:
-                        print("Retrying in 5 seconds...")
-                        time.sleep(5)
-                    else:
-                        print(f"[X] Giving up on {start_date} to {end_date} after {max_retries} attempts.")
+    e = df["events"]
+    hit, walk = e.isin(HITS), e.isin(WALKS)
+    no_ab = walk | e.isin(SAC_FLIES | SAC_BUNTS) | (e == "catcher_interf")
+    df["num_avg"], df["den_avg"] = hit, ~no_ab
+    df["num_obp"], df["den_obp"] = hit | walk, ~(e.isin(SAC_BUNTS) | (e == "catcher_interf"))
+    df["num_slg"], df["den_slg"] = e.map(HITS).fillna(0), ~no_ab
+    cols = [f"{k}_{m}" for m in METRICS for k in ("num", "den")]
+    df[cols] = df[cols].astype(float)
+    return df.reset_index(drop=True)
 
-    if not header_written:
-        raise RuntimeError("No data was fetched. Exiting.")
 
-    print(f"[✓] Data saved to {output_file}")
-    return pd.read_csv(output_file, low_memory=False)
+class Series:
+    """One metric for all batters, laid end to end (rows sorted by batter, then time)."""
 
-# -----------------------------------
-# Step 2: Process Plate Appearances
-# -----------------------------------
+    def __init__(self, df, metric):
+        self.num, self.den = df[f"num_{metric}"].to_numpy(), df[f"den_{metric}"].to_numpy()
+        self.cnum, self.cden = (np.concatenate([[0], np.cumsum(x)]) for x in (self.num, self.den))
+        self.batter = pd.factorize(df["batter"])[0]
+        self.n_batters = self.batter.max() + 1
+        self.prior = df.groupby("batter").cumcount().to_numpy()  # PAs before this one
+        self.game = pd.factorize(df["game_pk"])[0]
 
-def get_pa_outcomes(df):
-    df['is_hit'] = df['events'].isin(['single', 'double', 'triple', 'home_run']).astype(int)
-    df['is_on_base'] = df['events'].isin(['single', 'double', 'triple', 'home_run', 'walk', 'hit_by_pitch']).astype(int)
-    df['total_bases'] = df['events'].map({'single': 1, 'double': 2, 'triple': 3, 'home_run': 4}).fillna(0)
-    return df
+    def targets(self, history):
+        """PAs that count towards the metric and have at least `history` PAs before them."""
+        return np.flatnonzero((self.prior >= history) & (self.den > 0))
 
-def compute_rolling_stats(df, max_window=250):
-    df = df.sort_values(by='game_date')
-    results = []
+    def rate(self, t, near, far):
+        """Rate over the PAs from `far` to `near` PAs before t, inclusive (1 = previous PA)."""
+        num = self.cnum[t - near + 1] - self.cnum[t - far]
+        den = self.cden[t - near + 1] - self.cden[t - far]
+        return np.divide(num, den, out=np.full(len(t), np.nan), where=den > 0)
 
-    for window in range(1, max_window + 1):
-        rolling_avg = df['is_hit'].rolling(window).mean()
-        rolling_obp = df['is_on_base'].rolling(window).mean()
-        rolling_slg = df['total_bases'].rolling(window).mean()
 
-        temp = pd.DataFrame({
-            'player_id': df['batter'],
-            'game_date': df['game_date'],
-            'rolling_window': window,
-            'rolling_avg': rolling_avg,
-            'rolling_obp': rolling_obp,
-            'rolling_slg': rolling_slg,
-            'next_is_hit': df['is_hit'].shift(-1),
-            'next_is_on_base': df['is_on_base'].shift(-1),
-            'next_total_bases': df['total_bases'].shift(-1),
-        })
+# ----------------------------------- correlation, with batter-level bootstrap
 
-        results.append(temp)
+def batter_sums(x, y, batter, n_batters):
+    """Per-batter n, x, y, xx, yy, xy sums, skipping NaN x. `batter` must be sorted."""
+    ok = ~np.isnan(x)
+    x, y = np.where(ok, x, 0), np.where(ok, y, 0)
+    starts = np.flatnonzero(np.diff(batter, prepend=-1))
+    out = np.zeros((6, n_batters))
+    for i, v in enumerate((ok.astype(float), x, y, x*x, y*y, x*y)):
+        out[i, batter[starts]] = np.add.reduceat(v, starts)
+    return out
 
-    return pd.concat(results)
 
-def process_all_players(data, output_file='rolling_stats.csv'):
-    data = get_pa_outcomes(data)
-    data = data[['game_date', 'batter', 'events', 'is_hit', 'is_on_base', 'total_bases']]
-    data['game_date'] = pd.to_datetime(data['game_date'])
+def corr_from_sums(s):
+    n, x, y, xx, yy, xy = s
+    return (n*xy - x*y) / np.sqrt((n*xx - x*x) * (n*yy - y*y))
 
-    grouped = data.groupby('batter')
-    all_rolling = []
 
-    for batter, group in tqdm(grouped, desc="Processing batters"):
-        if len(group) < 260:
-            continue
-        stats = compute_rolling_stats(group)
-        all_rolling.append(stats)
+def boot_weights(n_batters):
+    """Resample whole batters: one batter's PAs are not independent observations."""
+    rng = np.random.default_rng(0)
+    return rng.multinomial(n_batters, np.full(n_batters, 1/n_batters), N_BOOT).T.astype(float)
 
-    final_df = pd.concat(all_rolling)
-    final_df.dropna(inplace=True)
-    final_df.to_csv(output_file, index=False)
-    print(f"[✓] Saved rolling stats to {output_file}")
-    return final_df
 
-# -----------------------------------
-# Step 3: Compute Correlations
-# -----------------------------------
+def corr_ci(s, w):
+    lo, hi = np.nanpercentile(corr_from_sums(s @ w), [2.5, 97.5])
+    return corr_from_sums(s.sum(axis=1)), lo, hi
 
-def compute_correlations(df, output_csv='correlation_table.csv'):
-    grouped = df.groupby('rolling_window')
 
-    results = []
-    for window, group in grouped:
-        corr_avg = group['rolling_avg'].corr(group['next_is_hit'])
-        corr_obp = group['rolling_obp'].corr(group['next_is_on_base'])
-        corr_slg = group['rolling_slg'].corr(group['next_total_bases'])
+def window_correlations(s, windows, history):
+    # The same target PAs are used for every window, so windows are comparable.
+    t, w = s.targets(history), boot_weights(s.n_batters)
+    rows = []
+    for n in windows:
+        r, lo, hi = corr_ci(batter_sums(s.rate(t, 1, n), s.num[t], s.batter[t], s.n_batters), w)
+        rows.append({"window": n, "corr": r, "lo": lo, "hi": hi, "n_targets": len(t)})
+    return pd.DataFrame(rows)
 
-        results.append({
-            'window': window,
-            'avg_corr': corr_avg,
-            'obp_corr': corr_obp,
-            'slg_corr': corr_slg
-        })
 
-    result_df = pd.DataFrame(results)
-    result_df.to_csv(output_csv, index=False)
-    print(f"[✓] Saved correlation table to {output_csv}")
-    return result_df
+def lag_correlations(s):
+    """Average correlation between a PA and a single PA k earlier, by distance k.
 
-# -----------------------------------
-# Step 4: Plot Correlations
-# -----------------------------------
+    If only fixed talent mattered this would be flat. A bump at short lags is recent
+    form (plus shared context). Pairs from the same game share a pitcher and a park,
+    so they are left out.
+    """
+    t, w = s.targets(LONG_HISTORY), boot_weights(s.n_batters)
+    y, b, g = s.num[t], s.batter[t], s.game[t]
+    rows = []
+    for lo_lag, hi_lag in LAG_BINS:
+        total = 0
+        for k in np.unique(np.linspace(lo_lag, hi_lag, 25).astype(int)):  # up to 25 lags per bin
+            p = t - k
+            x = np.where((s.den[p] > 0) & (s.game[p] != g), s.num[p], np.nan)
+            total = total + batter_sums(x, y, b, s.n_batters)
+        r, lo, hi = corr_ci(total, w)
+        rows.append({"lag_from": lo_lag, "lag_to": hi_lag, "corr": r, "lo": lo, "hi": hi})
+    return pd.DataFrame(rows)
 
-def plot_correlation_graphs(df):
-    def make_plot(df_slice, xlim, title, filename):
-        plt.figure(figsize=(10, 6))
-        plt.plot(df_slice['window'], df_slice['avg_corr'], label='AVG', color='blue')
-        plt.plot(df_slice['window'], df_slice['obp_corr'], label='OBP', color='green')
-        plt.plot(df_slice['window'], df_slice['slg_corr'], label='SLG', color='red')
-        plt.xlabel("Number of Prior Plate Appearances (N)")
-        plt.ylabel("Correlation with Next Outcome")
-        plt.title(title)
-        plt.xlim(xlim)
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.savefig(filename)
-        plt.close()
-        print(f"[✓] Saved plot to {filename}")
 
-    make_plot(df, xlim=(1, 250), title="Correlation vs Rolling Window (1–250)", filename="correlation_1_250.png")
-    make_plot(df[df['window'] <= 10], xlim=(1, 10), title="Correlation vs Rolling Window (1–10)", filename="correlation_1_10.png")
-    make_plot(df[df['window'] >= 11], xlim=(11, 250), title="Correlation vs Rolling Window (11–250)", filename="correlation_11_250.png")
+def hot_cold(s):
+    """What batters do next when their last 25 PAs were far above or below their norm.
 
-# -----------------------------------
-# MAIN PIPELINE
-# -----------------------------------
+    Hot/cold is judged against PAs 526-1025 ago, but the outcome is compared with PAs
+    26-525 ago. Using one baseline for both would fake a hot hand: "hot" would partly
+    select batters whose baseline was unluckily low, who then beat it by default.
+    """
+    t = s.targets(LONG_HISTORY + HOT_WINDOW)
+    mid = HOT_WINDOW + LONG_HISTORY // 2
+    recent, base = s.rate(t, 1, HOT_WINDOW), s.rate(t, HOT_WINDOW + 1, mid)
+    selection = s.rate(t, mid + 1, HOT_WINDOW + LONG_HISTORY)
+    d = pd.DataFrame({"recent": recent, "baseline": base, "selection": selection, "next": s.num[t], "batter": s.batter[t]}).dropna()
+    pct = (d["recent"] - d["selection"]).rank(pct=True)
+    d["group"] = pd.cut(pct, [0, .1, .9, 1], labels=["coldest 10%", "middle 80%", "hottest 10%"])
+    out = d.groupby("group", observed=True).agg(
+        n=("next", "size"), recent=("recent", "mean"), baseline=("baseline", "mean"), next=("next", "mean"))
+
+    # Hot-minus-cold gap in (next - baseline), with a batter-level bootstrap interval
+    d["resid"] = d["next"] - d["baseline"]
+    w = boot_weights(s.n_batters)
+    means = {}
+    for name in ("hottest 10%", "coldest 10%"):
+        q = d[d["group"] == name]
+        n = np.bincount(q["batter"], minlength=s.n_batters)
+        r = np.bincount(q["batter"], q["resid"], s.n_batters)
+        means[name] = np.append((r @ w) / (n @ w), r.sum() / n.sum())
+    gap = means["hottest 10%"] - means["coldest 10%"]
+    out["hot_minus_cold"], (out["gap_lo"], out["gap_hi"]) = gap[-1], np.percentile(gap[:-1], [2.5, 97.5])
+    return out.reset_index()
+
+
+def analyse(args):
+    df, metric = args
+    s = Series(df, metric)
+    return {"short": window_correlations(s, range(1, MAX_WINDOW + 1), MAX_WINDOW),
+            "long": window_correlations(s, [1, 5, 10, 25, 50, 100, 250] + LONG_WINDOWS, LONG_HISTORY),
+            "lag": lag_correlations(s),
+            "hot": hot_cold(s)}
+
+
+# ----------------------------------- plots
+
+def style(ax, title, xlabel, ylabel):
+    ax.set_title(title, loc="left")
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.grid(True, color="#e5e5e5", lw=.8)
+    ax.set_axisbelow(True)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(frameon=False)
+
+
+def save(fig, name):
+    fig.tight_layout()
+    fig.savefig(f"{OUT}/{name}", dpi=130)
+    plt.close(fig)
+
+
+def plot_windows(table, lo, hi):
+    fig, ax = plt.subplots(figsize=(9, 5.2))
+    for m in METRICS:
+        d = table[(table["metric"] == m) & table["window"].between(lo, hi)]
+        ax.plot(d["window"], d["corr"], color=COLORS[m], lw=2, label=m.upper())
+        ax.fill_between(d["window"], d["lo"], d["hi"], color=COLORS[m], alpha=.13, lw=0)
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(bottom=0)
+    style(ax, f"How well the last N plate appearances predict the next one (N = {lo}–{hi})",
+          "N, prior plate appearances (shading: 95% interval)", "Correlation with next outcome")
+    save(fig, f"correlation_{lo}_{hi}.png")
+
+
+def plot_lags(table):
+    fig, ax = plt.subplots(figsize=(9, 5.2))
+    for i, m in enumerate(METRICS):
+        d = table[table["metric"] == m]
+        ax.errorbar(np.arange(len(d)) + (i - 1) * .12, d["corr"],
+                    yerr=[d["corr"] - d["lo"], d["hi"] - d["corr"]],
+                    color=COLORS[m], marker="o", lw=2, elinewidth=1.2, label=m.upper())
+    ax.set_xticks(range(len(LAG_BINS)), [f"{a}–{b}" for a, b in LAG_BINS])
+    ax.set_ylim(bottom=min(0, table["lo"].min()))
+    style(ax, "Information in a single past plate appearance, by how long ago it was",
+          "Plate appearances ago (same game excluded; bars: 95% interval)", "Correlation with next outcome")
+    save(fig, "recency_by_lag.png")
+
+
+# ----------------------------------- main
 
 def main():
-    print("\n=== STEP 1: Fetching data ===")
-    data = fetch_statcast_data()
+    os.makedirs(OUT, exist_ok=True)
+    print("Loading plate appearances...")
+    df = prepare(load_plate_appearances())
+    print(f"{len(df):,} PAs, {df['batter'].nunique():,} batters, {df['game_pk'].nunique():,} games")
 
-    print("\n=== STEP 2: Processing rolling stats ===")
-    rolling_df = process_all_players(data)
+    print("Analysing...")
+    keep = ["batter", "game_pk"]
+    with ProcessPoolExecutor(3) as ex:
+        res = dict(zip(METRICS, ex.map(
+            analyse, [(df[keep + [f"num_{m}", f"den_{m}"]], m) for m in METRICS])))
+    tables = {k: pd.concat([res[m][k].assign(metric=m) for m in METRICS], ignore_index=True)
+              for k in ("short", "long", "lag", "hot")}
 
-    print("\n=== STEP 3: Computing correlations ===")
-    corr_df = compute_correlations(rolling_df)
+    for k, name in [("short", "correlation_table"), ("long", "correlation_long_windows"),
+                    ("lag", "recency_by_lag"), ("hot", "hot_cold")]:
+        t = tables[k]
+        t[["metric"] + [c for c in t if c != "metric"]].round(5).to_csv(f"{OUT}/{name}.csv", index=False)
+    for lo, hi in [(1, MAX_WINDOW), (1, 10), (11, MAX_WINDOW)]:
+        plot_windows(tables["short"], lo, hi)
+    plot_lags(tables["lag"])
 
-    print("\n=== STEP 4: Plotting ===")
-    plot_correlation_graphs(corr_df)
+    s = tables["short"]
+    print(s[s["window"].isin([1, 5, 10, 25, 50, 100, 250])].round(4).to_string(index=False))
+    for k in ("long", "lag", "hot"):
+        print(f"\n{k}\n{tables[k].round(4).to_string(index=False)}")
 
-    print("\n✅ All steps completed successfully!")
 
 if __name__ == "__main__":
     main()

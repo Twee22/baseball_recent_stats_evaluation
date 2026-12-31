@@ -7,8 +7,9 @@ __pycache__/
 # Data and output
 statcast_data.csv
 rolling_stats.csv
-correlation_table.csv
+/correlation_table.csv
 *.png
+!results/*
 
 # Jupyter
 .ipynb_checkpoints/
@@ -24,3 +25,7 @@ env/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Backfilled data
+statcast_month_ends.csv
+*.partial
